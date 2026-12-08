@@ -11,7 +11,9 @@ This node:
 2. Accepts segmentation prompts (text prompts only for LangSAM)
 3. Sends requests to remote LangSAM server
 4. Receives segmentation masks from the server
-5. Publishes binary masks for perception
+5. Publishes binary masks for perception; when the prompt matches several
+   distinct objects it publishes "MULTIPLE <json candidates>" on the status
+   topic and waits for the index on <prefix>/segment_choice (std_msgs/Int32)
 6. Generates and publishes segmented point clouds with:
    - Mask erosion to remove edge noise
    - Voxel downsampling (2mm default)
@@ -22,7 +24,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from sensor_msgs.msg import Image, CameraInfo, PointCloud2, PointField
-from std_msgs.msg import String, Header
+from std_msgs.msg import String, Header, Int32
 from cv_bridge import CvBridge
 import numpy as np
 import cv2
@@ -32,7 +34,56 @@ import struct
 import requests
 from io import BytesIO
 import base64
+import json
 import threading
+
+# Several hits for one prompt: the ones that are real alternatives are offered for a choice.
+CANDIDATE_MIN_SCORE_RATIO = 0.5  # of the best hit's score; weaker hits are not alternatives
+CANDIDATE_MAX_IOU = 0.5          # more overlap: the same object found twice
+CHOICE_TIMEOUT_S = 300.0         # no choice by then: the best hit (the asker gives up after ~120 s)
+
+
+def mask_iou(a, b):
+    union = np.logical_or(a, b).sum()
+    return float(np.logical_and(a, b).sum()) / union if union else 0.0
+
+
+def depth_in_m(depth):
+    """Depth image in metres: float images are metres already (Gazebo), integer ones millimetres."""
+    if depth.dtype in (np.float32, np.float64):
+        return np.nan_to_num(depth.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    return depth.astype(np.float32) / 1000.0
+
+
+def candidates(masks, scores, depth=None):
+    """The distinct objects among the hits, best first: [{index, side, distance_m, score}].
+
+    side is where the object's centre is in the image (left / middle / right third),
+    distance_m the median depth inside its mask (None without usable depth).
+    """
+    order = sorted(range(len(masks)), key=lambda i: -scores[i])
+    top = scores[order[0]]
+    kept = []
+    for i in order:
+        if scores[i] < CANDIDATE_MIN_SCORE_RATIO * top or not masks[i].any():
+            continue
+        if any(mask_iou(masks[i], masks[k]) >= CANDIDATE_MAX_IOU for k in kept):
+            continue
+        kept.append(i)
+    kept = kept or order[:1]
+    depth_m = depth_in_m(depth) if depth is not None else None
+    out = []
+    for i in kept:
+        xs = np.nonzero(masks[i])[1]
+        u = xs.mean() / masks[i].shape[1] if len(xs) else 0.5
+        side = 'left' if u < 1 / 3 else 'right' if u > 2 / 3 else 'middle'
+        dist = None
+        if depth_m is not None and depth_m.shape == masks[i].shape:
+            d = depth_m[masks[i]]
+            d = d[d > 0]
+            dist = round(float(np.median(d)), 2) if len(d) else None
+        out.append({'index': i, 'side': side, 'distance_m': dist, 'score': round(float(scores[i]), 3)})
+    return out
 
 
 class RemoteSegmentationNode(Node):
@@ -126,6 +177,16 @@ class RemoteSegmentationNode(Node):
             String,
             f'{self.topic_prefix}/segment_text',
             self.text_prompt_callback,
+            10
+        )
+
+        # Choice among several candidates (index into the MULTIPLE list)
+        self.pending = None  # {'masks', 'snapshot'} while a choice is open
+        self.choice_timer = None
+        self.choice_sub = self.create_subscription(
+            Int32,
+            f'{self.topic_prefix}/segment_choice',
+            lambda msg: self.choose(msg.data, 'chosen'),
             10
         )
 
@@ -381,6 +442,7 @@ class RemoteSegmentationNode(Node):
         """Callback for text-based segmentation prompt."""
         text_prompt = msg.data
         self.get_logger().info(f'Text segmentation request: "{text_prompt}"')
+        self.cancel_choice()  # a new prompt replaces an open question
 
         with self._image_lock:
             current_rgb = self.current_rgb
@@ -447,14 +509,18 @@ class RemoteSegmentationNode(Node):
                 mask = np.array(mask_data, dtype=bool)
                 masks.append(mask.astype(bool))
 
-            # Use the first (highest confidence) mask
-            mask = masks[0]
-            self.get_logger().info(f'Found {len(masks)} object(s), using highest confidence')
-            if result.get('labels'):
-                self.get_logger().info(f'Detected phrase: "{result["labels"][0]}"')
+            scores = result.get('scores') or []
+            if len(scores) != len(masks):  # no usable scores: all equal, the server's order stays
+                scores = [1.0] * len(masks)
+            cands = candidates(masks, scores, current_depth)
+            self.get_logger().info(f'Found {len(masks)} hit(s), {len(cands)} distinct: {cands}')
+            snapshot = (current_rgb, current_depth, current_frame_id, current_stamp)
+            if len(cands) > 1:
+                self.ask(cands, masks, snapshot)
+                return
 
             # Publish mask (pass the locally captured snapshot to avoid TOCTOU races)
-            self.publish_mask(mask, current_rgb, current_depth, current_frame_id, current_stamp)
+            self.publish_mask(masks[cands[0]['index']], *snapshot)
             self.publish_status('SUCCESS')
 
         except requests.exceptions.Timeout:
@@ -468,6 +534,33 @@ class RemoteSegmentationNode(Node):
             import traceback
             traceback.print_exc()
             self.publish_status(f'ERROR: {str(e)}')
+
+    def ask(self, cands, masks, snapshot):
+        """Offer the candidates; the choice (or the timeout) publishes one of them."""
+        self.pending = {'masks': [masks[c['index']] for c in cands], 'snapshot': snapshot}
+        self.choice_timer = self.create_timer(CHOICE_TIMEOUT_S, lambda: self.choose(0, 'no choice in time'))
+        listed = [{k: c[k] for k in ('side', 'distance_m', 'score')} for c in cands]
+        self.publish_status('MULTIPLE ' + json.dumps(listed))
+
+    def choose(self, i, why):
+        if self.pending is None:
+            self.get_logger().warn(f'Choice {i} ({why}) but no question is open')
+            return
+        pending = self.pending
+        self.cancel_choice()
+        if not 0 <= i < len(pending['masks']):
+            why = f'{why}, but {i} is out of range: best hit'
+            i = 0
+        self.get_logger().info(f'Candidate {i} ({why})')
+        self.publish_mask(pending['masks'][i], *pending['snapshot'])
+        self.publish_status('SUCCESS')
+
+    def cancel_choice(self):
+        if self.choice_timer is not None:
+            self.choice_timer.cancel()
+            self.destroy_timer(self.choice_timer)
+        self.choice_timer = None
+        self.pending = None
 
     def publish_mask(self, mask, current_rgb, current_depth, current_frame_id, current_stamp):
         """Publish segmentation mask and segmented point cloud."""
