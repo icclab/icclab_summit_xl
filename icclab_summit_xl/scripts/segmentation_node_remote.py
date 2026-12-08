@@ -38,8 +38,10 @@ import json
 import threading
 
 # Several hits for one prompt: the ones that are real alternatives are offered for a choice.
-CANDIDATE_MIN_SCORE_RATIO = 0.5  # of the best hit's score; weaker hits are not alternatives
+CANDIDATE_MIN_SCORE_RATIO = 0.6  # of the best hit's score; weaker hits are not alternatives (far ones were ~0.54)
 CANDIDATE_MAX_IOU = 0.5          # more overlap: the same object found twice
+CANDIDATE_MAX_DISTANCE_M = 4.0   # farther: not what the robot is working on
+CANDIDATE_SAME_M = 0.15          # centres closer than this: the same object found twice (box and its lid)
 CHOICE_TIMEOUT_S = 300.0         # no choice by then: the best hit (the asker gives up after ~120 s)
 
 
@@ -55,11 +57,12 @@ def depth_in_m(depth):
     return depth.astype(np.float32) / 1000.0
 
 
-def candidates(masks, scores, depth=None):
-    """The distinct objects among the hits, best first: [{index, side, distance_m, score}].
+def candidates(masks, scores, depth=None, K=None):
+    """The distinct objects among the hits, best first: [{index, side, distance_m, score, xyz}].
 
     side is where the object's centre is in the image (left / middle / right third),
-    distance_m the median depth inside its mask (None without usable depth).
+    distance_m the median depth inside its mask (None without usable depth), xyz the
+    mask centre in the camera's optical frame (None without depth or intrinsics K).
     """
     order = sorted(range(len(masks)), key=lambda i: -scores[i])
     top = scores[order[0]]
@@ -81,8 +84,19 @@ def candidates(masks, scores, depth=None):
         if depth_m is not None and depth_m.shape == masks[i].shape:
             d = depth_m[masks[i]]
             d = d[d > 0]
-            dist = round(float(np.median(d)), 2) if len(d) else None
-        out.append({'index': i, 'side': side, 'distance_m': dist, 'score': round(float(scores[i]), 3)})
+            dist = float(np.median(d)) if len(d) else None
+        xyz = None
+        if dist is not None and K is not None:
+            ys = np.nonzero(masks[i])[0]
+            fx, fy, cx, cy = K[0][0], K[1][1], K[0][2], K[1][2]
+            xyz = [round(float((xs.mean() - cx) * dist / fx), 3), round(float((ys.mean() - cy) * dist / fy), 3),
+                   round(dist, 3)]
+        if dist is not None and dist > CANDIDATE_MAX_DISTANCE_M and out:
+            continue
+        if xyz and any(c['xyz'] and np.linalg.norm(np.subtract(c['xyz'], xyz)) < CANDIDATE_SAME_M for c in out):
+            continue
+        out.append({'index': i, 'side': side, 'distance_m': None if dist is None else round(dist, 2),
+                    'score': round(float(scores[i]), 3), 'xyz': xyz})
     return out
 
 
@@ -512,7 +526,7 @@ class RemoteSegmentationNode(Node):
             scores = result.get('scores') or []
             if len(scores) != len(masks):  # no usable scores: all equal, the server's order stays
                 scores = [1.0] * len(masks)
-            cands = candidates(masks, scores, current_depth)
+            cands = candidates(masks, scores, current_depth, self.intrinsic_matrix)
             self.get_logger().info(f'Found {len(masks)} hit(s), {len(cands)} distinct: {cands}')
             snapshot = (current_rgb, current_depth, current_frame_id, current_stamp)
             if len(cands) > 1:
@@ -539,7 +553,8 @@ class RemoteSegmentationNode(Node):
         """Offer the candidates; the choice (or the timeout) publishes one of them."""
         self.pending = {'masks': [masks[c['index']] for c in cands], 'snapshot': snapshot}
         self.choice_timer = self.create_timer(CHOICE_TIMEOUT_S, lambda: self.choose(0, 'no choice in time'))
-        listed = [{k: c[k] for k in ('side', 'distance_m', 'score')} for c in cands]
+        frame = snapshot[2] or 'camera_color_optical_frame'
+        listed = [{**{k: c[k] for k in ('side', 'distance_m', 'score', 'xyz')}, 'frame': frame} for c in cands]
         self.publish_status('MULTIPLE ' + json.dumps(listed))
 
     def choose(self, i, why):

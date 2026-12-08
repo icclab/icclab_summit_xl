@@ -53,6 +53,33 @@ def test_float_depth_is_metres_and_missing_depth_gives_none():
     assert [x['distance_m'] for x in c] == [1.25, None]
 
 
+K = [[100.0, 0.0, 80.0], [0.0, 100.0, 45.0], [0.0, 0.0, 1.0]]  # fx, fy, cx, cy for the 160 x 90 test image
+
+
+def test_centre_in_camera_frame():
+    depth = np.full((90, 160), 2000, dtype=np.uint16)
+    (c,) = seg.candidates([box(10, 40)], [0.9], depth, K)
+    assert c['xyz'] == [round((24.5 - 80) * 2.0 / 100, 3), round((44.5 - 45) * 2.0 / 100, 3), 2.0]
+
+
+def test_same_place_twice_is_one_candidate():  # box and lid: masks apart in the image, centres close in space
+    depth = np.full((90, 160), 2000, dtype=np.uint16)
+    a, b = box(60, 70), box(66, 76)  # IoU 0.25, centres 0.12 m apart at 2 m
+    assert len(seg.candidates([a, b], [0.9, 0.85], depth, K)) == 1
+
+
+def test_far_hit_is_no_alternative():
+    depth = np.full((90, 160), 1400, dtype=np.uint16)
+    depth[:, 100:] = 5400
+    c = seg.candidates([box(10, 40), box(120, 150)], [0.9, 0.85], depth, K)
+    assert [x['distance_m'] for x in c] == [1.4]
+
+
+def test_hit_at_six_tenths_is_still_an_alternative_below_is_not():
+    assert len(seg.candidates([box(10, 40), box(120, 150)], [1.0, 0.6])) == 2
+    assert len(seg.candidates([box(10, 40), box(120, 150)], [1.0, 0.54])) == 1
+
+
 # --- the node: prompt -> MULTIPLE -> choice -> SUCCESS ---------------------------------------------
 
 @pytest.fixture
